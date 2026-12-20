@@ -379,42 +379,14 @@ export class HeliconeLanguageModel implements LanguageModelV2 {
       const processedStream = new ReadableStream<LanguageModelV2StreamPart>({
         async start(controller) {
           try {
+            let pending = '';
             while (true) {
               const { done, value } = await reader.read();
-              if (done) {
-                // Complete any outstanding tool calls before finishing
-                for (const [id, toolCall] of toolCalls) {
-                  if (!toolCall.completed) {
-                    controller.enqueue({
-                      type: 'tool-input-end',
-                      id: toolCall.id
-                    } as LanguageModelV2StreamPart);
-
-                    controller.enqueue({
-                      type: 'tool-call',
-                      toolCallId: toolCall.id,
-                      toolName: toolCall.name,
-                      input: toolCall.arguments,
-                      ...(toolCall.providerMetadata && { providerMetadata: toolCall.providerMetadata })
-                    } as LanguageModelV2StreamPart);
-
-                    toolCall.completed = true;
-                  }
-                }
-
-                controller.enqueue({
-                  type: 'finish',
-                  usage: usage as LanguageModelV2Usage,
-                  finishReason: actualFinishReason,
-                });
-                controller.close();
-                break;
-              }
-
-              const chunk = textDecoder.decode(value);
-
-              // Process each line in the chunk
-              for (const line of chunk.split('\n')) {
+              // A read can end inside a UTF-8 code point or a JSON line.
+              // At EOF, also process a final line without a trailing newline.
+              const lines = (pending + textDecoder.decode(value, { stream: !done })).split('\n');
+              pending = done ? '' : lines.pop()!;
+              for (const line of lines) {
                 const trimmed = line.trim();
                 if (!trimmed.startsWith('data: ')) continue;
 
@@ -557,7 +529,35 @@ export class HeliconeLanguageModel implements LanguageModelV2 {
                   // Skip malformed JSON chunks
                 }
               }
+              if (done) break;
             }
+
+            // Complete any outstanding tool calls before finishing
+            for (const [id, toolCall] of toolCalls) {
+              if (!toolCall.completed) {
+                controller.enqueue({
+                  type: 'tool-input-end',
+                  id: toolCall.id
+                } as LanguageModelV2StreamPart);
+
+                controller.enqueue({
+                  type: 'tool-call',
+                  toolCallId: toolCall.id,
+                  toolName: toolCall.name,
+                  input: toolCall.arguments,
+                  ...(toolCall.providerMetadata && { providerMetadata: toolCall.providerMetadata })
+                } as LanguageModelV2StreamPart);
+
+                toolCall.completed = true;
+              }
+            }
+
+            controller.enqueue({
+              type: 'finish',
+              usage: usage as LanguageModelV2Usage,
+              finishReason: actualFinishReason,
+            });
+            controller.close();
           } catch (error) {
             controller.error(error);
           }
